@@ -163,7 +163,7 @@ sudo ./mcast_node --config config.conf --id 0 --duration 10 --size 1400
 python3 tests/bench.py
 ```
 
-### 7.3. Проверка дампа памяти `./core` при краш-тесте
+### 6.3. Проверка дампа памяти `./core` при краш-тесте
 
 ```bash
 ulimit -c unlimited
