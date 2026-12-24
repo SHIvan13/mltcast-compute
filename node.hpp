@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <csignal>
@@ -25,7 +26,7 @@ constexpr size_t CHUNK_SIZE   = 1400;   // Без IP-фрагментации п
 constexpr size_t MAX_CHUNKS   = (MAX_PAYLOAD + CHUNK_SIZE - 1) / CHUNK_SIZE;
 constexpr uint32_t SYNC_MAGIC = 0xFFFFFFFF;
 
-// Функция принудительного краша программы для тестирования (отказоустойчивость, таймауты, watchdog)
+// Функция принудительного краша программы для тестирования (отказоустойчивость, таймауты, GDB core)
 [[noreturn]] inline void trigger_crash(const std::string& mode = "segfault") {
     const std::string m = config_detail::to_lower(mode);
     std::cerr << "[CRASH TEST] Triggering intentional crash (mode=" << m << ")\n" << std::flush;
@@ -71,7 +72,7 @@ public:
         for (size_t i = 0; i < cfg_.data_size; ++i)
             send_buf_[i] = static_cast<uint8_t>((i + cfg_.node_id) & 0xFF);
 
-        // Предвыделяем 2 слота под текущий и следующий цикл
+        // Предвыделяем 2 слота под текущий (c & 1) и следующий ((c + 1) & 1) циклы
         recv_buf_.assign(2 * MAX_NODES * MAX_PAYLOAD, 0);
         clear_slot(0);
         clear_slot(1);
@@ -85,7 +86,8 @@ public:
 
     // Стартовый барьер: ждём, пока все узлы выйдут на связь (без потери ранних пакетов цикла 0)
     void wait_for_peers() {
-        std::cout << "[Node " << cfg_.node_id << "] Init: nodes=" << cfg_.num_nodes
+        std::cout << "[Node " << cfg_.node_id << "] Init: mode=sequential (0->1->...->"
+                  << (cfg_.num_nodes - 1) << ") | nodes=" << cfg_.num_nodes
                   << " | size=" << cfg_.data_size << "B (" << total_chunks_ << " chunks)";
         if (cfg_.duration_sec > 0.0) {
             std::cout << " | duration=" << cfg_.duration_sec << "s";
@@ -151,7 +153,7 @@ public:
         }
 
         // Контрольный залп, чтобы отстающие узлы тоже вышли из барьера;
-        // параллельно принимаем и сохраняем пакеты цикла 0 от узлов, стартовавших раньше
+        // параллельно сохраняем ранние пакеты цикла 0 от узла 0, если он стартовал чуть раньше
         for (int i = 0; i < 3; ++i) {
             sendto(sock_, &sync_pkt, sizeof(sync_pkt), 0,
                    reinterpret_cast<sockaddr*>(&mcast_addr_), sizeof(mcast_addr_));
@@ -183,13 +185,21 @@ public:
         std::cout << "[Node " << cfg_.node_id << "] All " << cfg_.num_nodes
                   << " peers ready in " << total_wait_ms << " ms. Starting ";
         if (cfg_.duration_sec > 0.0) {
-            std::cout << "timed run for " << cfg_.duration_sec << "s..." << std::endl;
+            std::cout << "timed sequential run for " << cfg_.duration_sec << "s..." << std::endl;
         } else {
-            std::cout << cfg_.cycles << " cycles..." << std::endl;
+            std::cout << cfg_.cycles << " sequential cycles..." << std::endl;
         }
     }
 
-    // Основной цикл: передача -> прием от всех узлов -> вычисления
+    // Основной цикл последовательного обмена по очереди:
+    //   turn = 0: узел 0 отправляет всем, остальные ждут все чанки от узла 0
+    //   turn = 1: узел 1 отправляет всем, остальные ждут все чанки от узла 1
+    //   ...
+    //   turn = N-1: последний узел отправляет всем, остальные ждут все чанки от него
+    //   далее: вычисление результата над всеми полученными данными (включая от последнего узла)
+    //
+    // Время цикла (t1 - t0): от начала отправки первым узлом (узел 0) до завершения вычислений
+    // после получения данных от последнего узла в очереди (узел N-1).
     std::vector<double> run(uint32_t& timeouts_out) {
         const bool timed_mode = cfg_.duration_sec > 0.0;
         std::vector<double> latencies_us;
@@ -197,7 +207,6 @@ public:
         timeouts_out = 0;
 
         alignas(64) uint8_t pkt_buf[sizeof(PacketHeader) + CHUNK_SIZE];
-        const uint16_t expected_peers = cfg_.num_nodes - 1;
 
         const auto run_start = std::chrono::steady_clock::now();
         const auto run_end = run_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -210,54 +219,39 @@ public:
             }
 
             const int slot = c & 1;
+            // Засекаем начало цикла (для узла 0 — ровно перед началом его отправки)
             const auto t0 = std::chrono::steady_clock::now();
 
-            // 1. Отправка данных чанками
-            for (uint16_t idx = 0; idx < total_chunks_; ++idx) {
-                size_t offset = idx * CHUNK_SIZE;
-                uint16_t len = static_cast<uint16_t>(std::min(CHUNK_SIZE, cfg_.data_size - offset));
-
-                PacketHeader hdr{c, cfg_.node_id, idx, static_cast<uint16_t>(total_chunks_), len};
-                std::memcpy(pkt_buf, &hdr, sizeof(hdr));
-                std::memcpy(pkt_buf + sizeof(hdr), send_buf_.data() + offset, len);
-
-                sendto(sock_, pkt_buf, sizeof(hdr) + len, 0,
-                       reinterpret_cast<sockaddr*>(&mcast_addr_), sizeof(mcast_addr_));
-            }
-
-            // 2. Spin-poll прием данных от остальных узлов
             bool timed_out = false;
             bool duration_reached = false;
-            while (peers_done_[slot] < expected_peers) {
-                ssize_t n = recvfrom(sock_, pkt_buf, sizeof(pkt_buf), MSG_DONTWAIT, nullptr, nullptr);
-                if (n >= static_cast<ssize_t>(sizeof(PacketHeader))) {
-                    auto* hdr = reinterpret_cast<PacketHeader*>(pkt_buf);
-                    if (hdr->sender_id == cfg_.node_id || hdr->sender_id >= cfg_.num_nodes)
-                        continue;
 
-                    if (hdr->cycle_id == c || hdr->cycle_id == c + 1) {
-                        int s = hdr->cycle_id & 1;
-                        if (hdr->chunk_idx < total_chunks_ && hdr->chunk_len <= CHUNK_SIZE &&
-                            !seen_[s][hdr->sender_id][hdr->chunk_idx]) {
-                            seen_[s][hdr->sender_id][hdr->chunk_idx] = 1;
-                            uint8_t* dst = slot_ptr(s, hdr->sender_id) + hdr->chunk_idx * CHUNK_SIZE;
-                            std::memcpy(dst, pkt_buf + sizeof(PacketHeader), hdr->chunk_len);
-
-                            if (++recv_chunks_[s][hdr->sender_id] == total_chunks_) {
-                                ++peers_done_[s];
+            // Последовательная передача по очереди: 0 -> 1 -> ... -> num_nodes - 1
+            for (uint16_t turn = 0; turn < cfg_.num_nodes; ++turn) {
+                if (turn == cfg_.node_id) {
+                    // Наша очередь: отправляем все чанки текущего цикла всем узлам в мультикаст-группу
+                    send_chunks(c, pkt_buf);
+                } else {
+                    // Чужая очередь: ждём все чанки текущего цикла от узла `turn`
+                    while (recv_chunks_[slot][turn] < total_chunks_) {
+                        ssize_t n = recvfrom(sock_, pkt_buf, sizeof(pkt_buf), MSG_DONTWAIT, nullptr, nullptr);
+                        if (n >= static_cast<ssize_t>(sizeof(PacketHeader))) {
+                            store_packet(pkt_buf, n, c);
+                        } else {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (timed_mode && now >= run_end) {
+                                duration_reached = true;
+                                break;
+                            }
+                            auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count();
+                            if (elapsed > cfg_.timeout_us) {
+                                timed_out = true;
+                                ++timeouts_out;
+                                break;
                             }
                         }
                     }
-                } else {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (timed_mode && now >= run_end) {
-                        duration_reached = true;
-                        break;
-                    }
-                    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count();
-                    if (elapsed > cfg_.timeout_us) {
-                        timed_out = true;
-                        ++timeouts_out;
+
+                    if (duration_reached || timed_out) {
                         break;
                     }
                 }
@@ -270,11 +264,12 @@ public:
                 break;
             }
 
-            // 3. Элементарные вычисления над принятыми данными (векторизуется компилятором)
+            // Вычисления над данными всех узлов (после получения данных от последнего узла в очереди)
             if (!timed_out) {
-                compute(slot);
+                compute(slot, c);
             }
 
+            // Фиксируем время завершения вычислений после приёма данных от последнего узла
             const auto t1 = std::chrono::steady_clock::now();
             double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
             latencies_us.push_back(us);
@@ -298,7 +293,6 @@ private:
     std::vector<uint8_t> result_buf_;
     std::vector<uint8_t> recv_buf_;
 
-    uint16_t peers_done_[2]{};
     uint16_t recv_chunks_[2][MAX_NODES]{};
     uint8_t  seen_[2][MAX_NODES][MAX_CHUNKS]{};
 
@@ -307,46 +301,75 @@ private:
     }
 
     void clear_slot(int slot) {
-        peers_done_[slot] = 0;
         std::memset(recv_chunks_[slot], 0, sizeof(recv_chunks_[slot]));
         std::memset(seen_[slot], 0, sizeof(seen_[slot]));
     }
 
-    // Сохраняет пакеты циклов 0 и 1, пришедшие пока узел ещё завершал стартовый барьер
-    void stash_early_packet(const uint8_t* pkt_buf, ssize_t n) {
-        if (n < static_cast<ssize_t>(sizeof(PacketHeader))) return;
+    // Отправка всех чанков текущего цикла `c` в multicast-группу
+    void send_chunks(uint32_t c, uint8_t* pkt_buf) {
+        for (uint16_t idx = 0; idx < total_chunks_; ++idx) {
+            size_t offset = idx * CHUNK_SIZE;
+            uint16_t len = static_cast<uint16_t>(std::min(CHUNK_SIZE, cfg_.data_size - offset));
+
+            PacketHeader hdr{c, cfg_.node_id, idx, static_cast<uint16_t>(total_chunks_), len};
+            std::memcpy(pkt_buf, &hdr, sizeof(hdr));
+            std::memcpy(pkt_buf + sizeof(hdr), send_buf_.data() + offset, len);
+
+            sendto(sock_, pkt_buf, sizeof(hdr) + len, 0,
+                   reinterpret_cast<sockaddr*>(&mcast_addr_), sizeof(mcast_addr_));
+        }
+    }
+
+    // Разбор и сохранение входящего пакета для текущего (c) или следующего (c + 1) цикла
+    void store_packet(const uint8_t* pkt_buf, ssize_t n, uint32_t c) {
         const auto* hdr = reinterpret_cast<const PacketHeader*>(pkt_buf);
-        if (hdr->sender_id == cfg_.node_id || hdr->sender_id >= cfg_.num_nodes) return;
-        if (hdr->cycle_id > 1) return;
-        if (hdr->chunk_idx >= total_chunks_ || hdr->chunk_len > CHUNK_SIZE) return;
-        if (n < static_cast<ssize_t>(sizeof(PacketHeader) + hdr->chunk_len)) return;
+        if (hdr->sender_id == cfg_.node_id || hdr->sender_id >= cfg_.num_nodes) {
+            return;
+        }
+        if (hdr->cycle_id != c && hdr->cycle_id != c + 1) {
+            return;
+        }
+        if (hdr->chunk_idx >= total_chunks_ || hdr->chunk_len > CHUNK_SIZE) {
+            return;
+        }
+        if (n < static_cast<ssize_t>(sizeof(PacketHeader) + hdr->chunk_len)) {
+            return;
+        }
 
         const int s = hdr->cycle_id & 1;
         if (!seen_[s][hdr->sender_id][hdr->chunk_idx]) {
             seen_[s][hdr->sender_id][hdr->chunk_idx] = 1;
             uint8_t* dst = slot_ptr(s, hdr->sender_id) + hdr->chunk_idx * CHUNK_SIZE;
             std::memcpy(dst, pkt_buf + sizeof(PacketHeader), hdr->chunk_len);
-
-            if (++recv_chunks_[s][hdr->sender_id] == total_chunks_) {
-                ++peers_done_[s];
-            }
+            ++recv_chunks_[s][hdr->sender_id];
         }
     }
 
-    // Поэлементное сложение и XOR по всем принятым буферам
-    void compute(int slot) {
-        std::memcpy(result_buf_.data(), send_buf_.data(), cfg_.data_size);
-        for (uint16_t p = 0; p < cfg_.num_nodes; ++p) {
-            if (p == cfg_.node_id) continue;
-            const uint8_t* src = slot_ptr(slot, p);
+    // Сохраняет пакеты циклов 0 и 1, пришедшие пока узел ещё завершал стартовый барьер
+    void stash_early_packet(const uint8_t* pkt_buf, ssize_t n) {
+        if (n < static_cast<ssize_t>(sizeof(PacketHeader))) return;
+        const auto* hdr = reinterpret_cast<const PacketHeader*>(pkt_buf);
+        if (hdr->cycle_id > 1) return;
+        store_packet(pkt_buf, n, 0);
+    }
+
+    // Поэлементное сложение и XOR по всем буферам строго в порядке очереди 0 -> 1 -> ... -> N-1
+    // (итоговый result_buf_ и checksum_ гарантированно совпадают на всех узлах кластера)
+    void compute(int slot, uint32_t cycle_id) {
+        const uint8_t* first = (cfg_.node_id == 0) ? send_buf_.data() : slot_ptr(slot, 0);
+        std::memcpy(result_buf_.data(), first, cfg_.data_size);
+
+        for (uint16_t p = 1; p < cfg_.num_nodes; ++p) {
+            const uint8_t* src = (p == cfg_.node_id) ? send_buf_.data() : slot_ptr(slot, p);
             for (size_t i = 0; i < cfg_.data_size; ++i) {
                 result_buf_[i] = static_cast<uint8_t>((result_buf_[i] + src[i]) ^ 0x5A);
             }
         }
+
         // Накопление контрольной суммы, чтобы компилятор не вырезал вычисления
         uint64_t acc = 0;
         for (size_t i = 0; i < cfg_.data_size; ++i) acc += result_buf_[i];
-        checksum_ ^= acc;
+        checksum_ ^= (acc + static_cast<uint64_t>(cycle_id) + 1ULL);
     }
 
     void setup_socket() {
